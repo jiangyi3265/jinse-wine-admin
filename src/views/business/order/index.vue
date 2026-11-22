@@ -63,14 +63,17 @@
     </el-form>
     <template #footer><el-button :disabled="storeAssignmentSaving" @click="storeAssignmentOpen = false">取消</el-button><el-button type="primary" icon="Check" :loading="storeAssignmentSaving" @click="saveStoreAssignment">确认分配</el-button></template>
   </el-dialog>
-  <el-dialog v-model="deliveryOpen" title="填写发货信息" width="min(560px, 94vw)" append-to-body>
-    <el-form ref="deliveryRef" :model="deliveryForm" :rules="deliveryRules" label-width="110px">
-      <el-form-item label="发货门店">{{ deliveryTarget?.shippingStoreName || '历史订单未分配' }}</el-form-item>
+  <el-dialog v-model="deliveryOpen" title="填写发货信息" width="min(560px, 94vw)" append-to-body :close-on-click-modal="!deliverySaving" :close-on-press-escape="!deliverySaving" :show-close="!deliverySaving">
+    <el-form ref="deliveryRef" :model="deliveryForm" :rules="deliveryRules" :disabled="deliverySaving" label-width="110px">
+      <el-form-item label="发货门店">
+        <business-lookup v-if="canAssignStore(deliveryTarget)" v-model="deliveryForm.shippingStoreId" owner="order" field="shippingStoreId" active-only :placeholder="deliveryTarget.shippingStoreName || '使用默认发货门店'" />
+        <span v-else>{{ deliveryTarget?.shippingStoreName || '历史订单未分配' }}</span>
+      </el-form-item>
       <el-form-item label="快递公司" prop="company"><el-select v-model="deliveryForm.company" filterable allow-create default-first-option placeholder="请选择快递公司" @change="selectCompany"><el-option v-for="item in companies" :key="item.code" :label="item.name" :value="item.name" /></el-select></el-form-item>
       <el-form-item label="物流单号" prop="trackingNo"><el-input v-model.trim="deliveryForm.trackingNo" maxlength="128" placeholder="填写承运商返回的运单号" /></el-form-item>
     </el-form>
     <el-alert title="保存后订单会进入待收货，买家可在订单详情查看物流摘要。" type="info" :closable="false" />
-    <template #footer><el-button @click="deliveryOpen = false">取消</el-button><el-button type="primary" :loading="deliverySaving" @click="saveDelivery">保存发货信息</el-button></template>
+    <template #footer><el-button :disabled="deliverySaving" @click="deliveryOpen = false">取消</el-button><el-button type="primary" :loading="deliverySaving" @click="saveDelivery">保存发货信息</el-button></template>
   </el-dialog>
 </template>
 
@@ -159,7 +162,10 @@ async function saveStoreAssignment() {
   } catch (error) { ElMessage.error(error.message || '发货门店分配失败') }
   finally { storeAssignmentSaving.value = false }
 }
-const deliveryForm = reactive({ company: '', companyCode: '', trackingNo: '', lastTrace: '', expectedShippingStoreId: null })
+const deliveryForm = reactive({
+  company: '', companyCode: '', trackingNo: '', lastTrace: '', shippingStoreId: null,
+  expectedShippingStoreId: null, expectedOrderStatus: '', expectedTrackingNo: ''
+})
 const deliveryRules = {
   company: [{ required: true, message: '请选择快递公司', trigger: ['blur', 'change'] }],
   trackingNo: [{ required: true, message: '请输入物流单号', trigger: 'blur' }],
@@ -192,28 +198,37 @@ function fulfillmentAlertType(detail) {
   return detail.fulfillmentMode === 'pickup' ? 'warning' : 'info'
 }
 async function openDelivery(detail) {
-  if (detail.status === 'paid' && !detail.shippingStoreId) return ElMessage.warning('请先指定发货门店')
   deliveryTarget.value = detail
   Object.assign(deliveryForm, {
     company: detail.delivery?.company || '',
     companyCode: detail.delivery?.companyCode || '',
     trackingNo: detail.delivery?.trackingNo || '',
     lastTrace: '',
+    shippingStoreId: detail.shippingStoreId || null,
     expectedShippingStoreId: detail.shippingStoreId || null,
+    expectedOrderStatus: detail.status,
+    expectedTrackingNo: detail.delivery?.trackingNo || '',
   })
   deliveryOpen.value = true
   try { companies.value = (await getDeliveryCompanies()).data || [] }
   catch { ElMessage.warning('快递公司列表加载失败，可以手动填写公司名称') }
 }
 async function saveDelivery() {
-  try { if (!await deliveryRef.value.validate()) return } catch { return }
+  if (deliverySaving.value) return
   deliverySaving.value = true
   try {
-    const response = await updateOrderDelivery(deliveryTarget.value.orderId, { ...deliveryForm })
-    deliveryTarget.value.delivery = response.data
-    deliveryTarget.value.status = response.data?.orderStatus || deliveryTarget.value.status
+    try { if (!await deliveryRef.value.validate()) return } catch { return }
+    const order = deliveryTarget.value
+    const { shippingStoreId, ...body } = deliveryForm
+    if (canAssignStore(order)) body.shippingStoreId = shippingStoreId || body.expectedShippingStoreId
+    const response = await updateOrderDelivery(order.orderId, body)
+    order.delivery = response.data
+    order.status = response.data?.orderStatus || order.status
     deliveryOpen.value = false
     ElMessage.success('发货信息已保存，订单已进入待收货')
+    try {
+      Object.assign(order, (await getBusiness('order', order.orderId)).data)
+    } catch { ElMessage.warning('订单详情刷新失败，请重新打开查看最新发货门店') }
     await recordsRef.value?.reload()
   } catch (error) {
     ElMessage.error(error.message || '发货信息保存失败')
